@@ -1,94 +1,87 @@
 package pepjebs.bunkbeds.mixin;
 
-import net.minecraft.block.BedBlock;
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityType;
-import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.world.TeleportTarget;
-import net.minecraft.world.World;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.portal.TeleportTransition;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-import pepjebs.bunkbeds.BunkBedsMod;
+import pepjebs.bunkbeds.SpawnStackingComponent;
 
 import java.util.Optional;
 
-@Mixin(ServerPlayerEntity.class)
-abstract public class ServerPlayerEntityMixin extends Entity {
+@Mixin(ServerPlayer.class)
+public abstract class ServerPlayerEntityMixin extends Entity {
 
-    private static ServerPlayerEntityMixin player;
+    // findRespawnAndUseSpawnBlock is static and isn't given the player, so remember who is respawning
+    @Unique
+    private static ServerPlayer bunkbeds$respawningPlayer;
 
-    public ServerPlayerEntityMixin(EntityType<?> type, World world) {
-        super(type, world);
+    public ServerPlayerEntityMixin(EntityType<?> type, Level level) {
+        super(type, level);
     }
 
-    @Inject(
-            method = "setSpawnPoint",
-            at = @At("RETURN")
-    )
-    private void pushBedSpawn(
-            ServerPlayerEntity.Respawn respawn,
-            boolean sendMessage,
-            CallbackInfo ci) {
-        if (respawn == null) {
+    @Inject(method = "setRespawnPosition", at = @At("RETURN"))
+    private void pushBedSpawn(ServerPlayer.RespawnConfig respawn, boolean sendMessage, CallbackInfo ci) {
+        if (respawn == null || respawn.forced() || !(this.level() instanceof ServerLevel serverLevel)) {
             return;
         }
-        var position = respawn.respawnData().getPos();
-        if (position != null && !respawn.forced()
-                && respawn.respawnData().getDimension() == World.OVERWORLD) {
-            var playerName = this.getName().getString();
-            BunkBedsMod.PLAYER_BEDS_KEY.get(
-                    this.getEntityWorld()
-            ).pushPlayerSpawnPos(
-                    this.getEntityWorld(),
-                    playerName,
-                    position
+        var respawnData = respawn.respawnData();
+        if (respawnData.dimension() == Level.OVERWORLD) {
+            SpawnStackingComponent.get(serverLevel).pushPlayerSpawnPos(
+                    serverLevel.getServer().overworld(),
+                    this.getName().getString(),
+                    respawnData.pos()
             );
         }
     }
 
-    @Inject(method = "getRespawnTarget", at = @At("HEAD"))
-    private void injectAtRespawnTarget(
+    @Inject(method = "findRespawnPositionAndUseSpawnBlock", at = @At("HEAD"))
+    private void rememberRespawningPlayer(
             boolean alive,
-            TeleportTarget.PostDimensionTransition postDimensionTransition,
-            CallbackInfoReturnable<TeleportTarget> ci
+            TeleportTransition.PostTeleportTransition postTeleportTransition,
+            CallbackInfoReturnable<TeleportTransition> cir
     ) {
-        player = this;
+        bunkbeds$respawningPlayer = (ServerPlayer) (Object) this;
     }
 
     @Inject(
-            method = "findRespawnPosition",
-            at = @At(
-                    value = "INVOKE",
-                    target = "Ljava/util/Optional;empty()Ljava/util/Optional;"
-            ),
+            method = "findRespawnAndUseSpawnBlock",
+            at = @At(value = "INVOKE", target = "Ljava/util/Optional;empty()Ljava/util/Optional;"),
             cancellable = true
     )
     private static void injectSpawnFromBedStack(
-            ServerWorld world, ServerPlayerEntity.Respawn respawn, boolean bl,
-            CallbackInfoReturnable<Optional<ServerPlayerEntity.RespawnPos>> cir
+            ServerLevel level, ServerPlayer.RespawnConfig respawn, boolean consumeSpawnBlock,
+            CallbackInfoReturnable<Optional<ServerPlayer.RespawnPosAngle>> cir
     ) {
+        var player = bunkbeds$respawningPlayer;
+        if (player == null) {
+            return;
+        }
+        var overworld = level.getServer().overworld();
         var playerName = player.getName().getString();
-        BunkBedsMod.PLAYER_BEDS_KEY.get(world).popPlayerSpawnPos(world, playerName);
-        var spawns = BunkBedsMod.PLAYER_BEDS_KEY.get(world).playerSpawns(playerName);
-        BunkBedsMod.LOGGER.info(spawns);
-        if (spawns == null || spawns.isEmpty()){
+        var component = SpawnStackingComponent.get(level);
+        component.popPlayerSpawnPos(overworld, playerName);
+        var spawns = component.playerSpawns(playerName);
+        if (spawns == null || spawns.isEmpty()) {
             return;
         }
-        var newPos = spawns.get(0);
-        var blockState = world.getBlockState(newPos);
-        var wakeUp = BedBlock.findWakeUpPosition(
-                EntityType.PLAYER, world, newPos, blockState.get(BedBlock.FACING), respawn.respawnData().pitch());
-        if (wakeUp.isEmpty()) {
+        var bedPos = spawns.get(0);
+        var blockState = overworld.getBlockState(bedPos);
+        var standUp = BedBlock.findStandUpPosition(
+                EntityTypes.PLAYER, overworld, bedPos, blockState.getValue(BedBlock.FACING), respawn.respawnData().pitch());
+        if (standUp.isEmpty()) {
             return;
         }
-        cir.setReturnValue(Optional.of(new ServerPlayerEntity.RespawnPos(
-                wakeUp.get(),
-                respawn.respawnData().yaw(),
-                respawn.respawnData().pitch()
-        )));
+        cir.setReturnValue(Optional.of(ServerPlayer.RespawnPosAngle.of(
+                standUp.get(), bedPos, respawn.respawnData().pitch())));
     }
 }
